@@ -3,6 +3,9 @@
 //! 🤖 Generated with [SplitRS](https://github.com/cool-japan/splitrs)
 
 use super::row_order::{SortedRow, merge_scaled_rows};
+use super::spmv_kernel::{csr_row_dot_f32_scalar, csr_row_dot_f64_scalar};
+#[cfg(target_arch = "x86_64")]
+use super::spmv_kernel::{spmv_f32_avx2_fma, spmv_f64_avx2_fma};
 use super::types::*;
 use crate::csc::CscMatrix;
 use crate::csr::CsrMatrix;
@@ -27,18 +30,38 @@ pub fn spmv<T: Scalar + Clone + Field>(alpha: T, a: &CsrMatrix<T>, x: &[T], beta
     assert_eq!(x.len(), a.ncols(), "x length must equal number of columns");
     assert_eq!(y.len(), a.nrows(), "y length must equal number of rows");
     let is_beta_zero = Scalar::abs(beta.clone()) <= T::epsilon();
-    for i in 0..a.nrows() {
-        let start = a.row_ptrs()[i];
-        let end = a.row_ptrs()[i + 1];
-        let mut sum = T::zero();
-        for k in start..end {
-            let col = a.col_indices()[k];
-            sum = sum + a.values()[k].clone() * x[col].clone();
+    let row_ptrs = a.row_ptrs();
+    let col_indices = a.col_indices();
+    let values = a.values();
+    for (row_bounds, yi) in row_ptrs.windows(2).zip(y.iter_mut()) {
+        let cols = &col_indices[row_bounds[0]..row_bounds[1]];
+        let vals = &values[row_bounds[0]..row_bounds[1]];
+        let mut sum0 = T::zero();
+        let mut sum1 = T::zero();
+        let mut sum2 = T::zero();
+        let mut sum3 = T::zero();
+        let (col_chunks, col_rem) = cols.as_chunks::<4>();
+        let (val_chunks, val_rem) = vals.as_chunks::<4>();
+        for (cc, vc) in col_chunks.iter().zip(val_chunks.iter()) {
+            // SAFETY: `CsrMatrix` invariants guarantee every column index is `< a.ncols()`,
+            // and the assertion above ensures `x.len() == a.ncols()`.
+            unsafe {
+                sum0 = sum0 + vc[0].clone() * x.get_unchecked(cc[0]).clone();
+                sum1 = sum1 + vc[1].clone() * x.get_unchecked(cc[1]).clone();
+                sum2 = sum2 + vc[2].clone() * x.get_unchecked(cc[2]).clone();
+                sum3 = sum3 + vc[3].clone() * x.get_unchecked(cc[3]).clone();
+            }
         }
+        for (&col, val) in col_rem.iter().zip(val_rem.iter()) {
+            // SAFETY: `CsrMatrix` invariants guarantee `col < a.ncols() == x.len()`.
+            let xval = unsafe { x.get_unchecked(col) };
+            sum0 = sum0 + val.clone() * xval.clone();
+        }
+        let sum = (sum0 + sum1) + (sum2 + sum3);
         if is_beta_zero {
-            y[i] = alpha.clone() * sum;
+            *yi = alpha.clone() * sum;
         } else {
-            y[i] = alpha.clone() * sum + beta.clone() * y[i].clone();
+            *yi = alpha.clone() * sum + beta.clone() * yi.clone();
         }
     }
 }
@@ -859,8 +882,7 @@ where
 }
 /// SIMD-optimized sparse matrix-vector multiplication for f64: y = alpha * A * x + beta * y
 ///
-/// Uses 4-way accumulation and software prefetching for better performance.
-/// Falls back to scalar implementation for small rows.
+/// Uses AVX2 + FMA on x86-64 when available and 4-way unrolled accumulation otherwise.
 pub fn spmv_f64_simd(alpha: f64, a: &CsrMatrix<f64>, x: &[f64], beta: f64, y: &mut [f64]) {
     assert_eq!(x.len(), a.ncols(), "x length must equal number of columns");
     assert_eq!(y.len(), a.nrows(), "y length must equal number of rows");
@@ -868,50 +890,39 @@ pub fn spmv_f64_simd(alpha: f64, a: &CsrMatrix<f64>, x: &[f64], beta: f64, y: &m
     let row_ptrs = a.row_ptrs();
     let col_indices = a.col_indices();
     let values = a.values();
-    for i in 0..a.nrows() {
-        let start = row_ptrs[i];
-        let end = row_ptrs[i + 1];
-        let row_nnz = end - start;
-        let mut sum0 = 0.0f64;
-        let mut sum1 = 0.0f64;
-        let mut sum2 = 0.0f64;
-        let mut sum3 = 0.0f64;
-        let chunks = row_nnz / 4;
-        let remainder = row_nnz % 4;
-        let mut k = start;
-        for _ in 0..chunks {
-            let col0 = col_indices[k];
-            let col1 = col_indices[k + 1];
-            let col2 = col_indices[k + 2];
-            let col3 = col_indices[k + 3];
-            if k + 8 < end {
-                let prefetch_col = col_indices[k + 8];
-                if prefetch_col < x.len() {
-                    let _ = x.get(prefetch_col);
-                }
-            }
-            sum0 += values[k] * x[col0];
-            sum1 += values[k + 1] * x[col1];
-            sum2 += values[k + 2] * x[col2];
-            sum3 += values[k + 3] * x[col3];
-            k += 4;
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        // SAFETY: CPU feature check passed above; CSR invariants and input assertions
+        // guarantee all row pointers and column indices are in bounds.
+        unsafe {
+            spmv_f64_avx2_fma(
+                alpha,
+                row_ptrs,
+                col_indices,
+                values,
+                x,
+                beta,
+                y,
+                is_beta_zero,
+            );
         }
-        for _ in 0..remainder {
-            let col = col_indices[k];
-            sum0 += values[k] * x[col];
-            k += 1;
-        }
-        let sum = sum0 + sum1 + sum2 + sum3;
+        return;
+    }
+    for (row_bounds, yi) in row_ptrs.windows(2).zip(y.iter_mut()) {
+        let cols = &col_indices[row_bounds[0]..row_bounds[1]];
+        let vals = &values[row_bounds[0]..row_bounds[1]];
+        // SAFETY: `CsrMatrix` invariants guarantee every column index `< a.ncols() == x.len()`.
+        let sum = unsafe { csr_row_dot_f64_scalar(cols, vals, x) };
         if is_beta_zero {
-            y[i] = alpha * sum;
+            *yi = alpha * sum;
         } else {
-            y[i] = alpha * sum + beta * y[i];
+            *yi = alpha * sum + beta * *yi;
         }
     }
 }
 /// SIMD-optimized sparse matrix-vector multiplication for f32: y = alpha * A * x + beta * y
 ///
-/// Uses 8-way accumulation for better throughput on f32.
+/// Uses AVX2 + FMA on x86-64 when available and 4-way unrolled accumulation otherwise.
 pub fn spmv_f32_simd(alpha: f32, a: &CsrMatrix<f32>, x: &[f32], beta: f32, y: &mut [f32]) {
     assert_eq!(x.len(), a.ncols(), "x length must equal number of columns");
     assert_eq!(y.len(), a.nrows(), "y length must equal number of rows");
@@ -919,31 +930,33 @@ pub fn spmv_f32_simd(alpha: f32, a: &CsrMatrix<f32>, x: &[f32], beta: f32, y: &m
     let row_ptrs = a.row_ptrs();
     let col_indices = a.col_indices();
     let values = a.values();
-    for i in 0..a.nrows() {
-        let start = row_ptrs[i];
-        let end = row_ptrs[i + 1];
-        let row_nnz = end - start;
-        let mut sums = [0.0f32; 8];
-        let chunks = row_nnz / 8;
-        let remainder = row_nnz % 8;
-        let mut k = start;
-        for _ in 0..chunks {
-            for j in 0..8 {
-                let col = col_indices[k + j];
-                sums[j] += values[k + j] * x[col];
-            }
-            k += 8;
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        // SAFETY: CPU feature check passed above; CSR invariants and input assertions
+        // guarantee all row pointers and column indices are in bounds.
+        unsafe {
+            spmv_f32_avx2_fma(
+                alpha,
+                row_ptrs,
+                col_indices,
+                values,
+                x,
+                beta,
+                y,
+                is_beta_zero,
+            );
         }
-        for idx in 0..remainder {
-            let col = col_indices[k];
-            sums[idx % 8] += values[k] * x[col];
-            k += 1;
-        }
-        let sum = sums[0] + sums[1] + sums[2] + sums[3] + sums[4] + sums[5] + sums[6] + sums[7];
+        return;
+    }
+    for (row_bounds, yi) in row_ptrs.windows(2).zip(y.iter_mut()) {
+        let cols = &col_indices[row_bounds[0]..row_bounds[1]];
+        let vals = &values[row_bounds[0]..row_bounds[1]];
+        // SAFETY: `CsrMatrix` invariants guarantee every column index `< a.ncols() == x.len()`.
+        let sum = unsafe { csr_row_dot_f32_scalar(cols, vals, x) };
         if is_beta_zero {
-            y[i] = alpha * sum;
+            *yi = alpha * sum;
         } else {
-            y[i] = alpha * sum + beta * y[i];
+            *yi = alpha * sum + beta * *yi;
         }
     }
 }
@@ -966,33 +979,10 @@ pub fn spmv_f64_par(alpha: f64, a: &CsrMatrix<f64>, x: &[f64], beta: f64, y: &mu
     let col_indices = a.col_indices();
     let values = a.values();
     y.par_iter_mut().enumerate().for_each(|(i, yi)| {
-        let start = row_ptrs[i];
-        let end = row_ptrs[i + 1];
-        let mut sum0 = 0.0f64;
-        let mut sum1 = 0.0f64;
-        let mut sum2 = 0.0f64;
-        let mut sum3 = 0.0f64;
-        let row_nnz = end - start;
-        let chunks = row_nnz / 4;
-        let remainder = row_nnz % 4;
-        let mut k = start;
-        for _ in 0..chunks {
-            let col0 = col_indices[k];
-            let col1 = col_indices[k + 1];
-            let col2 = col_indices[k + 2];
-            let col3 = col_indices[k + 3];
-            sum0 += values[k] * x[col0];
-            sum1 += values[k + 1] * x[col1];
-            sum2 += values[k + 2] * x[col2];
-            sum3 += values[k + 3] * x[col3];
-            k += 4;
-        }
-        for _ in 0..remainder {
-            let col = col_indices[k];
-            sum0 += values[k] * x[col];
-            k += 1;
-        }
-        let sum = sum0 + sum1 + sum2 + sum3;
+        let cols = &col_indices[row_ptrs[i]..row_ptrs[i + 1]];
+        let vals = &values[row_ptrs[i]..row_ptrs[i + 1]];
+        // SAFETY: `CsrMatrix` invariants guarantee every column index `< a.ncols() == x.len()`.
+        let sum = unsafe { csr_row_dot_f64_scalar(cols, vals, x) };
         if is_beta_zero {
             *yi = alpha * sum;
         } else {
@@ -1016,26 +1006,10 @@ pub fn spmv_f32_par(alpha: f32, a: &CsrMatrix<f32>, x: &[f32], beta: f32, y: &mu
     let col_indices = a.col_indices();
     let values = a.values();
     y.par_iter_mut().enumerate().for_each(|(i, yi)| {
-        let start = row_ptrs[i];
-        let end = row_ptrs[i + 1];
-        let mut sums = [0.0f32; 8];
-        let row_nnz = end - start;
-        let chunks = row_nnz / 8;
-        let remainder = row_nnz % 8;
-        let mut k = start;
-        for _ in 0..chunks {
-            for j in 0..8 {
-                let col = col_indices[k + j];
-                sums[j] += values[k + j] * x[col];
-            }
-            k += 8;
-        }
-        for idx in 0..remainder {
-            let col = col_indices[k];
-            sums[idx % 8] += values[k] * x[col];
-            k += 1;
-        }
-        let sum = sums[0] + sums[1] + sums[2] + sums[3] + sums[4] + sums[5] + sums[6] + sums[7];
+        let cols = &col_indices[row_ptrs[i]..row_ptrs[i + 1]];
+        let vals = &values[row_ptrs[i]..row_ptrs[i + 1]];
+        // SAFETY: `CsrMatrix` invariants guarantee every column index `< a.ncols() == x.len()`.
+        let sum = unsafe { csr_row_dot_f32_scalar(cols, vals, x) };
         if is_beta_zero {
             *yi = alpha * sum;
         } else {
@@ -1199,47 +1173,45 @@ where
 pub fn spmv_f64_blocked(alpha: f64, a: &CsrMatrix<f64>, x: &[f64], beta: f64, y: &mut [f64]) {
     assert_eq!(x.len(), a.ncols(), "x length must equal number of columns");
     assert_eq!(y.len(), a.nrows(), "y length must equal number of rows");
-    const BLOCK_SIZE: usize = 256;
     let is_beta_zero = beta.abs() <= f64::EPSILON;
     let row_ptrs = a.row_ptrs();
     let col_indices = a.col_indices();
     let values = a.values();
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        // SAFETY: CPU feature check passed above; CSR invariants and input assertions
+        // guarantee all row pointers and column indices are in bounds.
+        unsafe {
+            spmv_f64_avx2_fma(
+                alpha,
+                row_ptrs,
+                col_indices,
+                values,
+                x,
+                beta,
+                y,
+                is_beta_zero,
+            );
+        }
+        return;
+    }
+    const BLOCK_SIZE: usize = 256;
     let m = a.nrows();
     let mut row = 0;
     while row < m {
         let block_end = (row + BLOCK_SIZE).min(m);
-        for i in row..block_end {
-            let start = row_ptrs[i];
-            let end = row_ptrs[i + 1];
-            let mut sum0 = 0.0f64;
-            let mut sum1 = 0.0f64;
-            let mut sum2 = 0.0f64;
-            let mut sum3 = 0.0f64;
-            let row_nnz = end - start;
-            let chunks = row_nnz / 4;
-            let remainder = row_nnz % 4;
-            let mut k = start;
-            for _ in 0..chunks {
-                let col0 = col_indices[k];
-                let col1 = col_indices[k + 1];
-                let col2 = col_indices[k + 2];
-                let col3 = col_indices[k + 3];
-                sum0 += values[k] * x[col0];
-                sum1 += values[k + 1] * x[col1];
-                sum2 += values[k + 2] * x[col2];
-                sum3 += values[k + 3] * x[col3];
-                k += 4;
-            }
-            for _ in 0..remainder {
-                let col = col_indices[k];
-                sum0 += values[k] * x[col];
-                k += 1;
-            }
-            let sum = sum0 + sum1 + sum2 + sum3;
+        for (row_bounds, yi) in row_ptrs[row..=block_end]
+            .windows(2)
+            .zip(y[row..block_end].iter_mut())
+        {
+            let cols = &col_indices[row_bounds[0]..row_bounds[1]];
+            let vals = &values[row_bounds[0]..row_bounds[1]];
+            // SAFETY: `CsrMatrix` invariants guarantee every column index `< a.ncols() == x.len()`.
+            let sum = unsafe { csr_row_dot_f64_scalar(cols, vals, x) };
             if is_beta_zero {
-                y[i] = alpha * sum;
+                *yi = alpha * sum;
             } else {
-                y[i] = alpha * sum + beta * y[i];
+                *yi = alpha * sum + beta * *yi;
             }
         }
         row = block_end;
@@ -1249,40 +1221,45 @@ pub fn spmv_f64_blocked(alpha: f64, a: &CsrMatrix<f64>, x: &[f64], beta: f64, y:
 pub fn spmv_f32_blocked(alpha: f32, a: &CsrMatrix<f32>, x: &[f32], beta: f32, y: &mut [f32]) {
     assert_eq!(x.len(), a.ncols(), "x length must equal number of columns");
     assert_eq!(y.len(), a.nrows(), "y length must equal number of rows");
-    const BLOCK_SIZE: usize = 256;
     let is_beta_zero = beta.abs() <= f32::EPSILON;
     let row_ptrs = a.row_ptrs();
     let col_indices = a.col_indices();
     let values = a.values();
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        // SAFETY: CPU feature check passed above; CSR invariants and input assertions
+        // guarantee all row pointers and column indices are in bounds.
+        unsafe {
+            spmv_f32_avx2_fma(
+                alpha,
+                row_ptrs,
+                col_indices,
+                values,
+                x,
+                beta,
+                y,
+                is_beta_zero,
+            );
+        }
+        return;
+    }
+    const BLOCK_SIZE: usize = 256;
     let m = a.nrows();
     let mut row = 0;
     while row < m {
         let block_end = (row + BLOCK_SIZE).min(m);
-        for i in row..block_end {
-            let start = row_ptrs[i];
-            let end = row_ptrs[i + 1];
-            let mut sums = [0.0f32; 8];
-            let row_nnz = end - start;
-            let chunks = row_nnz / 8;
-            let remainder = row_nnz % 8;
-            let mut k = start;
-            for _ in 0..chunks {
-                for j in 0..8 {
-                    let col = col_indices[k + j];
-                    sums[j] += values[k + j] * x[col];
-                }
-                k += 8;
-            }
-            for idx in 0..remainder {
-                let col = col_indices[k];
-                sums[idx % 8] += values[k] * x[col];
-                k += 1;
-            }
-            let sum = sums[0] + sums[1] + sums[2] + sums[3] + sums[4] + sums[5] + sums[6] + sums[7];
+        for (row_bounds, yi) in row_ptrs[row..=block_end]
+            .windows(2)
+            .zip(y[row..block_end].iter_mut())
+        {
+            let cols = &col_indices[row_bounds[0]..row_bounds[1]];
+            let vals = &values[row_bounds[0]..row_bounds[1]];
+            // SAFETY: `CsrMatrix` invariants guarantee every column index `< a.ncols() == x.len()`.
+            let sum = unsafe { csr_row_dot_f32_scalar(cols, vals, x) };
             if is_beta_zero {
-                y[i] = alpha * sum;
+                *yi = alpha * sum;
             } else {
-                y[i] = alpha * sum + beta * y[i];
+                *yi = alpha * sum + beta * *yi;
             }
         }
         row = block_end;
@@ -1306,42 +1283,39 @@ pub fn spmv_f64_hybrid(alpha: f64, a: &CsrMatrix<f64>, x: &[f64], beta: f64, y: 
     let row_ptrs = a.row_ptrs();
     let col_indices = a.col_indices();
     let values = a.values();
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 =
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
     y.par_chunks_mut(CHUNK_SIZE)
         .enumerate()
         .for_each(|(chunk_idx, y_chunk)| {
             let start_row = chunk_idx * CHUNK_SIZE;
-            for (local_i, yi) in y_chunk.iter_mut().enumerate() {
-                let i = start_row + local_i;
-                if i >= a.nrows() {
-                    break;
+            let end_row = start_row + y_chunk.len();
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 {
+                // SAFETY: CPU feature check passed above; slice bounds cover `start_row..end_row`.
+                unsafe {
+                    spmv_f64_avx2_fma(
+                        alpha,
+                        &row_ptrs[start_row..=end_row],
+                        col_indices,
+                        values,
+                        x,
+                        beta,
+                        y_chunk,
+                        is_beta_zero,
+                    );
                 }
-                let start = row_ptrs[i];
-                let end = row_ptrs[i + 1];
-                let mut sum0 = 0.0f64;
-                let mut sum1 = 0.0f64;
-                let mut sum2 = 0.0f64;
-                let mut sum3 = 0.0f64;
-                let row_nnz = end - start;
-                let chunks = row_nnz / 4;
-                let remainder = row_nnz % 4;
-                let mut k = start;
-                for _ in 0..chunks {
-                    let col0 = col_indices[k];
-                    let col1 = col_indices[k + 1];
-                    let col2 = col_indices[k + 2];
-                    let col3 = col_indices[k + 3];
-                    sum0 += values[k] * x[col0];
-                    sum1 += values[k + 1] * x[col1];
-                    sum2 += values[k + 2] * x[col2];
-                    sum3 += values[k + 3] * x[col3];
-                    k += 4;
-                }
-                for _ in 0..remainder {
-                    let col = col_indices[k];
-                    sum0 += values[k] * x[col];
-                    k += 1;
-                }
-                let sum = sum0 + sum1 + sum2 + sum3;
+                return;
+            }
+            for (row_bounds, yi) in row_ptrs[start_row..=end_row]
+                .windows(2)
+                .zip(y_chunk.iter_mut())
+            {
+                let cols = &col_indices[row_bounds[0]..row_bounds[1]];
+                let vals = &values[row_bounds[0]..row_bounds[1]];
+                // SAFETY: `CsrMatrix` invariants guarantee every column index `< a.ncols() == x.len()`.
+                let sum = unsafe { csr_row_dot_f64_scalar(cols, vals, x) };
                 if is_beta_zero {
                     *yi = alpha * sum;
                 } else {
@@ -1925,6 +1899,75 @@ mod tests {
                 y[i],
                 expected[i]
             );
+        }
+    }
+    #[test]
+    fn test_spmv_fastpath_exact_dyadic_all_row_lengths() {
+        let ncols = 32usize;
+        let nrows = 26usize;
+        let mut row_ptrs = Vec::with_capacity(nrows + 1);
+        let mut col_indices = Vec::new();
+        let mut vals_f64 = Vec::new();
+        let mut vals_f32 = Vec::new();
+        row_ptrs.push(0);
+        for row_len in 0..nrows {
+            for k in 0..row_len {
+                let col = (k * 3) % ncols;
+                let v = ((k % 7) as i32 - 3) as f64 * 0.25;
+                col_indices.push(col);
+                vals_f64.push(v);
+                vals_f32.push(v as f32);
+            }
+            row_ptrs.push(col_indices.len());
+        }
+        let a64 = CsrMatrix::new(
+            nrows,
+            ncols,
+            row_ptrs.clone(),
+            col_indices.clone(),
+            vals_f64,
+        )
+        .unwrap();
+        let a32 = CsrMatrix::new(nrows, ncols, row_ptrs, col_indices, vals_f32).unwrap();
+        let x64: Vec<f64> = (0..ncols)
+            .map(|j| ((j % 5) as i32 - 2) as f64 * 0.5)
+            .collect();
+        let x32: Vec<f32> = x64.iter().map(|&v| v as f32).collect();
+
+        for &(alpha, beta) in &[(1.0, 0.0), (0.5, 0.25)] {
+            let init64: Vec<f64> = (0..nrows).map(|i| (i as f64) * 0.5).collect();
+            let init32: Vec<f32> = init64.iter().map(|&v| v as f32).collect();
+            let mut expected64 = init64.clone();
+            for i in 0..nrows {
+                let mut s = 0.0f64;
+                for (c, &v) in a64.row_iter(i) {
+                    s += v * x64[c];
+                }
+                expected64[i] = if beta == 0.0 {
+                    alpha * s
+                } else {
+                    alpha * s + beta * expected64[i]
+                };
+            }
+            let expected32: Vec<f32> = expected64.iter().map(|&v| v as f32).collect();
+
+            let (mut y_gen, mut y_simd, mut y_blk) =
+                (init64.clone(), init64.clone(), init64.clone());
+            spmv(alpha, &a64, &x64, beta, &mut y_gen);
+            spmv_f64_simd(alpha, &a64, &x64, beta, &mut y_simd);
+            spmv_f64_blocked(alpha, &a64, &x64, beta, &mut y_blk);
+            assert_eq!(y_gen, expected64);
+            assert_eq!(y_simd, expected64);
+            assert_eq!(y_blk, expected64);
+
+            let (mut y32_gen, mut y32_simd, mut y32_blk) =
+                (init32.clone(), init32.clone(), init32.clone());
+            spmv(alpha as f32, &a32, &x32, beta as f32, &mut y32_gen);
+            spmv_f32_simd(alpha as f32, &a32, &x32, beta as f32, &mut y32_simd);
+            spmv_f32_blocked(alpha as f32, &a32, &x32, beta as f32, &mut y32_blk);
+            assert_eq!(y32_gen, expected32);
+            assert_eq!(y32_simd, expected32);
+            assert_eq!(y32_blk, expected32);
         }
     }
 }
