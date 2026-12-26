@@ -43,19 +43,13 @@ pub fn spmv<T: Scalar + Clone + Field>(alpha: T, a: &CsrMatrix<T>, x: &[T], beta
         let (col_chunks, col_rem) = cols.as_chunks::<4>();
         let (val_chunks, val_rem) = vals.as_chunks::<4>();
         for (cc, vc) in col_chunks.iter().zip(val_chunks.iter()) {
-            // SAFETY: `CsrMatrix` invariants guarantee every column index is `< a.ncols()`,
-            // and the assertion above ensures `x.len() == a.ncols()`.
-            unsafe {
-                sum0 = sum0 + vc[0].clone() * x.get_unchecked(cc[0]).clone();
-                sum1 = sum1 + vc[1].clone() * x.get_unchecked(cc[1]).clone();
-                sum2 = sum2 + vc[2].clone() * x.get_unchecked(cc[2]).clone();
-                sum3 = sum3 + vc[3].clone() * x.get_unchecked(cc[3]).clone();
-            }
+            sum0 = sum0 + vc[0].clone() * x[cc[0]].clone();
+            sum1 = sum1 + vc[1].clone() * x[cc[1]].clone();
+            sum2 = sum2 + vc[2].clone() * x[cc[2]].clone();
+            sum3 = sum3 + vc[3].clone() * x[cc[3]].clone();
         }
         for (&col, val) in col_rem.iter().zip(val_rem.iter()) {
-            // SAFETY: `CsrMatrix` invariants guarantee `col < a.ncols() == x.len()`.
-            let xval = unsafe { x.get_unchecked(col) };
-            sum0 = sum0 + val.clone() * xval.clone();
+            sum0 = sum0 + val.clone() * x[col].clone();
         }
         let sum = (sum0 + sum1) + (sum2 + sum3);
         if is_beta_zero {
@@ -892,8 +886,7 @@ pub fn spmv_f64_simd(alpha: f64, a: &CsrMatrix<f64>, x: &[f64], beta: f64, y: &m
     let values = a.values();
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-        // SAFETY: CPU feature check passed above; CSR invariants and input assertions
-        // guarantee all row pointers and column indices are in bounds.
+        // SAFETY: CPU feature check passed above.
         unsafe {
             spmv_f64_avx2_fma(
                 alpha,
@@ -911,8 +904,7 @@ pub fn spmv_f64_simd(alpha: f64, a: &CsrMatrix<f64>, x: &[f64], beta: f64, y: &m
     for (row_bounds, yi) in row_ptrs.windows(2).zip(y.iter_mut()) {
         let cols = &col_indices[row_bounds[0]..row_bounds[1]];
         let vals = &values[row_bounds[0]..row_bounds[1]];
-        // SAFETY: `CsrMatrix` invariants guarantee every column index `< a.ncols() == x.len()`.
-        let sum = unsafe { csr_row_dot_f64_scalar(cols, vals, x) };
+        let sum = csr_row_dot_f64_scalar(cols, vals, x);
         if is_beta_zero {
             *yi = alpha * sum;
         } else {
@@ -932,8 +924,7 @@ pub fn spmv_f32_simd(alpha: f32, a: &CsrMatrix<f32>, x: &[f32], beta: f32, y: &m
     let values = a.values();
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-        // SAFETY: CPU feature check passed above; CSR invariants and input assertions
-        // guarantee all row pointers and column indices are in bounds.
+        // SAFETY: CPU feature check passed above.
         unsafe {
             spmv_f32_avx2_fma(
                 alpha,
@@ -951,8 +942,7 @@ pub fn spmv_f32_simd(alpha: f32, a: &CsrMatrix<f32>, x: &[f32], beta: f32, y: &m
     for (row_bounds, yi) in row_ptrs.windows(2).zip(y.iter_mut()) {
         let cols = &col_indices[row_bounds[0]..row_bounds[1]];
         let vals = &values[row_bounds[0]..row_bounds[1]];
-        // SAFETY: `CsrMatrix` invariants guarantee every column index `< a.ncols() == x.len()`.
-        let sum = unsafe { csr_row_dot_f32_scalar(cols, vals, x) };
+        let sum = csr_row_dot_f32_scalar(cols, vals, x);
         if is_beta_zero {
             *yi = alpha * sum;
         } else {
@@ -981,8 +971,7 @@ pub fn spmv_f64_par(alpha: f64, a: &CsrMatrix<f64>, x: &[f64], beta: f64, y: &mu
     y.par_iter_mut().enumerate().for_each(|(i, yi)| {
         let cols = &col_indices[row_ptrs[i]..row_ptrs[i + 1]];
         let vals = &values[row_ptrs[i]..row_ptrs[i + 1]];
-        // SAFETY: `CsrMatrix` invariants guarantee every column index `< a.ncols() == x.len()`.
-        let sum = unsafe { csr_row_dot_f64_scalar(cols, vals, x) };
+        let sum = csr_row_dot_f64_scalar(cols, vals, x);
         if is_beta_zero {
             *yi = alpha * sum;
         } else {
@@ -1008,8 +997,7 @@ pub fn spmv_f32_par(alpha: f32, a: &CsrMatrix<f32>, x: &[f32], beta: f32, y: &mu
     y.par_iter_mut().enumerate().for_each(|(i, yi)| {
         let cols = &col_indices[row_ptrs[i]..row_ptrs[i + 1]];
         let vals = &values[row_ptrs[i]..row_ptrs[i + 1]];
-        // SAFETY: `CsrMatrix` invariants guarantee every column index `< a.ncols() == x.len()`.
-        let sum = unsafe { csr_row_dot_f32_scalar(cols, vals, x) };
+        let sum = csr_row_dot_f32_scalar(cols, vals, x);
         if is_beta_zero {
             *yi = alpha * sum;
         } else {
@@ -1179,8 +1167,7 @@ pub fn spmv_f64_blocked(alpha: f64, a: &CsrMatrix<f64>, x: &[f64], beta: f64, y:
     let values = a.values();
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-        // SAFETY: CPU feature check passed above; CSR invariants and input assertions
-        // guarantee all row pointers and column indices are in bounds.
+        // SAFETY: CPU feature check passed above.
         unsafe {
             spmv_f64_avx2_fma(
                 alpha,
@@ -1206,8 +1193,7 @@ pub fn spmv_f64_blocked(alpha: f64, a: &CsrMatrix<f64>, x: &[f64], beta: f64, y:
         {
             let cols = &col_indices[row_bounds[0]..row_bounds[1]];
             let vals = &values[row_bounds[0]..row_bounds[1]];
-            // SAFETY: `CsrMatrix` invariants guarantee every column index `< a.ncols() == x.len()`.
-            let sum = unsafe { csr_row_dot_f64_scalar(cols, vals, x) };
+            let sum = csr_row_dot_f64_scalar(cols, vals, x);
             if is_beta_zero {
                 *yi = alpha * sum;
             } else {
@@ -1227,8 +1213,7 @@ pub fn spmv_f32_blocked(alpha: f32, a: &CsrMatrix<f32>, x: &[f32], beta: f32, y:
     let values = a.values();
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-        // SAFETY: CPU feature check passed above; CSR invariants and input assertions
-        // guarantee all row pointers and column indices are in bounds.
+        // SAFETY: CPU feature check passed above.
         unsafe {
             spmv_f32_avx2_fma(
                 alpha,
@@ -1254,8 +1239,7 @@ pub fn spmv_f32_blocked(alpha: f32, a: &CsrMatrix<f32>, x: &[f32], beta: f32, y:
         {
             let cols = &col_indices[row_bounds[0]..row_bounds[1]];
             let vals = &values[row_bounds[0]..row_bounds[1]];
-            // SAFETY: `CsrMatrix` invariants guarantee every column index `< a.ncols() == x.len()`.
-            let sum = unsafe { csr_row_dot_f32_scalar(cols, vals, x) };
+            let sum = csr_row_dot_f32_scalar(cols, vals, x);
             if is_beta_zero {
                 *yi = alpha * sum;
             } else {
@@ -1293,7 +1277,7 @@ pub fn spmv_f64_hybrid(alpha: f64, a: &CsrMatrix<f64>, x: &[f64], beta: f64, y: 
             let end_row = start_row + y_chunk.len();
             #[cfg(target_arch = "x86_64")]
             if use_avx2 {
-                // SAFETY: CPU feature check passed above; slice bounds cover `start_row..end_row`.
+                // SAFETY: CPU feature check passed above.
                 unsafe {
                     spmv_f64_avx2_fma(
                         alpha,
@@ -1314,8 +1298,7 @@ pub fn spmv_f64_hybrid(alpha: f64, a: &CsrMatrix<f64>, x: &[f64], beta: f64, y: 
             {
                 let cols = &col_indices[row_bounds[0]..row_bounds[1]];
                 let vals = &values[row_bounds[0]..row_bounds[1]];
-                // SAFETY: `CsrMatrix` invariants guarantee every column index `< a.ncols() == x.len()`.
-                let sum = unsafe { csr_row_dot_f64_scalar(cols, vals, x) };
+                let sum = csr_row_dot_f64_scalar(cols, vals, x);
                 if is_beta_zero {
                     *yi = alpha * sum;
                 } else {
@@ -1968,6 +1951,73 @@ mod tests {
             assert_eq!(y32_gen, expected32);
             assert_eq!(y32_simd, expected32);
             assert_eq!(y32_blk, expected32);
+        }
+    }
+
+    #[test]
+    fn test_spmv_fastpath_empty_and_bounds_checked_kernels() {
+        for &(nrows, ncols) in &[(0usize, 0usize), (0, 4), (4, 0)] {
+            let a64 = CsrMatrix::<f64>::zeros(nrows, ncols);
+            let a32 = CsrMatrix::<f32>::zeros(nrows, ncols);
+            let x64 = vec![1.0f64; ncols];
+            let x32 = vec![1.0f32; ncols];
+            let mut y64 = vec![2.0f64; nrows];
+            let mut y32 = vec![2.0f32; nrows];
+            spmv(1.0, &a64, &x64, 0.0, &mut y64);
+            assert!(y64.iter().all(|&v| v == 0.0));
+            spmv_f64_simd(1.0, &a64, &x64, 0.5, &mut y64);
+            assert!(y64.iter().all(|&v| v == 0.0));
+            spmv_f64_blocked(1.0, &a64, &x64, 0.0, &mut y64);
+            assert!(y64.iter().all(|&v| v == 0.0));
+            spmv_f32_simd(1.0, &a32, &x32, 0.0, &mut y32);
+            assert!(y32.iter().all(|&v| v == 0.0));
+            spmv_f32_blocked(1.0, &a32, &x32, 0.0, &mut y32);
+            assert!(y32.iter().all(|&v| v == 0.0));
+        }
+
+        // Verify scalar and AVX2+FMA kernels bounds-check column indices rather
+        // than performing unchecked reads when given an out-of-range column.
+        let x64 = [1.0f64; 4];
+        let x32 = [1.0f32; 4];
+        for cols in [vec![4usize], vec![0, 1, 2, 3, 0, 1, 2, 4]] {
+            let vals64 = vec![1.0f64; cols.len()];
+            let vals32 = vec![1.0f32; cols.len()];
+            assert!(
+                std::panic::catch_unwind(|| csr_row_dot_f64_scalar(&cols, &vals64, &x64)).is_err()
+            );
+            assert!(
+                std::panic::catch_unwind(|| csr_row_dot_f32_scalar(&cols, &vals32, &x32)).is_err()
+            );
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                let row_ptrs = [0usize, cols.len()];
+                assert!(
+                    std::panic::catch_unwind(|| {
+                        let mut y64 = [0.0f64; 1];
+                        // SAFETY: CPU feature check passed above.
+                        unsafe {
+                            spmv_f64_avx2_fma(
+                                1.0, &row_ptrs, &cols, &vals64, &x64, 0.0, &mut y64, true,
+                            );
+                        }
+                    })
+                    .is_err()
+                );
+                assert!(
+                    std::panic::catch_unwind(|| {
+                        let mut y32 = [0.0f32; 1];
+                        // SAFETY: CPU feature check passed above.
+                        unsafe {
+                            spmv_f32_avx2_fma(
+                                1.0, &row_ptrs, &cols, &vals32, &x32, 0.0, &mut y32, true,
+                            );
+                        }
+                    })
+                    .is_err()
+                );
+            }
         }
     }
 }
